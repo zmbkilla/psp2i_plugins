@@ -1,0 +1,11 @@
+# build output: no binaries in the repo
+build/
+build_*/
+output/
+*.dll
+*.so
+*.wasm
+*.pdb
+*.obj
+*.exp
+*.lib
