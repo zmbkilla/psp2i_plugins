@@ -1,16 +1,11 @@
-/* example_plugin.c -- a plugin that changes nothing: it shows each part of
- * psp2i_plugin.h and passes every call on unchanged. Copy example_plugin.dll
- * into the game's "plugins" folder to try it; its lines in the console log
- * start with "plugin example:".
- *
+/* Example plugin: changes nothing; shows each part of the plugin interface and logs what it sees.
  * MIT License, Copyright (c) 2026 zmbkilla. */
 #include "psp2i_plugin.h"
 
 static const psp2i_api *api;
 static unsigned frames;
 
-/* Firmware override: sceNetInetInit (NID 0x17943399). Logs the call, then
- * runs what was there before (the port's answer). */
+/* Logs sceNetInetInit and runs it unchanged. */
 static void on_inet_init(psp2i_call *call, void *user) {
     (void)user;
     api->log("sceNetInetInit called (from 0x%08X)", api->reg(31));
@@ -18,24 +13,26 @@ static void on_inet_init(psp2i_call *call, void *user) {
     api->log("sceNetInetInit answered 0x%08X", api->reg(2));
 }
 
-/* Function hook: setFrameRate (0x08B81890, one of the hook points in the
- * port's hooks.txt). Logs the frame rate the game asks for, then runs it. */
+/* Logs the frame rate the game sets and runs it unchanged. */
 static void on_set_frame_rate(psp2i_call *call, void *user) {
     (void)user;
     api->log("the game sets its frame rate to %u", api->arg(0));
     call->original(call);
 }
 
+/* Logs once after 600 frames. */
 static void on_frame(void *user) {
     (void)user;
     if (++frames == 600) api->log("10 s of frames");
 }
 
+/* Logs the frame count on exit. */
 static void on_exit(void *user) {
     (void)user;
     api->log("closing after %u frames", frames);
 }
 
+/* Registers the override, the hook and the callbacks. */
 PSP2I_PLUGIN_EXPORT int psp2i_plugin_init(const psp2i_api *a, psp2i_plugin_info *info) {
     if (a->version < 1) return 1;
     api = a;

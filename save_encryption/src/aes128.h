@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-typedef struct { uint8_t rk[176]; } aes128_ctx;   /* the 11 round keys */
+typedef struct { uint32_t ek[44], dk[44]; } aes128_ctx;
 
 void aes128_init(aes128_ctx *c, const uint8_t key[16]);
 void aes128_encrypt(const aes128_ctx *c, const uint8_t in[16], uint8_t out[16]);

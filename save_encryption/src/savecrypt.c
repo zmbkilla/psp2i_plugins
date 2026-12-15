@@ -1,5 +1,4 @@
-/* PSP savedata encryption (the firmware's chnnlsv service), so saves are
- * interchangeable with a real PSP and with PPSSPP.
+/* PSP savedata encryption: the save cipher and hashes for save modes 1, 3 and 5.
  *
  * Ported from PPSSPP (Core/HLE/sceChnnlsv.cpp and the save routines in
  * Core/Dialog/SavedataParam.cpp, https://github.com/hrydgard/ppsspp), which is
@@ -10,10 +9,9 @@
  * Only the PSP's AES-CBC commands with fixed keys are needed (KIRK commands
  * 4 and 7): the save modes a game can use without a console-unique key
  * (1, 3 and 5; PSP2i uses 5). The console-unique ("fuse") commands are not
- * available, exactly as in PPSSPP: hashes that need them come out as the
- * 0x01 fill PPSSPP writes. AES itself is aes128.c (portable C, MIT); the IV
- * seed comes from the system random generator instead of KIRK command 14. */
-
+ * available: hashes that need them come out as a 0x01 fill. AES itself is
+ * aes128.c (portable C, MIT); the IV seed comes from the system random
+ * generator instead of KIRK command 14. */
 #include "savecrypt.h"
 #include "aes128.h"
 
@@ -23,14 +21,11 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <bcrypt.h>                       /* BCryptGenRandom */
+#include <bcrypt.h>
 #else
-#include <sys/random.h>                   /* getentropy (POSIX systems, WASI) */
+#include <sys/random.h>
 #endif
 
-/* ---- KIRK commands 4 / 7 ----------------------------------------------------------- */
-
-/* The libkirk key slots the save modes use (KIRK key seeds). */
 static const struct { int seed; uint8_t key[16]; } KEYS[] = {
     {   3, { 0x98, 0x02, 0xC4, 0xE6, 0xEC, 0x9E, 0x9E, 0x2F, 0xFC, 0x63, 0x4C, 0xE4, 0x2F, 0xBB, 0x46, 0x68 } },
     {   4, { 0x99, 0x24, 0x4C, 0xD2, 0x58, 0xF5, 0x1B, 0xCB, 0xB0, 0x61, 0x9C, 0xA7, 0x38, 0x30, 0x07, 0x5F } },
@@ -50,12 +45,10 @@ static const struct { int seed; uint8_t key[16]; } KEYS[] = {
 enum { KIRK_CMD_ENCRYPT_IV_0 = 4, KIRK_CMD_ENCRYPT_IV_FUSE = 5, KIRK_CMD_DECRYPT_IV_0 = 7, KIRK_CMD_DECRYPT_IV_FUSE = 8 };
 enum { KIRK_MODE_ENCRYPT_CBC = 4, KIRK_MODE_DECRYPT_CBC = 5 };
 
-/* The key slots' AES round keys, made on first use. The plugin interface
- * runs everything on the game's thread, so no lock is needed. */
 static aes128_ctx g_key[NKEYS];
 static int g_keys_ready;
 
-/* One AES block with key slot `k`. */
+/* One AES block with a key slot. */
 static int aes_block(int k, int enc, const uint8_t in[16], uint8_t out[16]) {
     if (!g_keys_ready) {
         for (int i = 0; i < NKEYS; i++) aes128_init(&g_key[i], KEYS[i].key);
@@ -66,11 +59,12 @@ static int aes_block(int k, int enc, const uint8_t in[16], uint8_t out[16]) {
     return 0;
 }
 
+/* Fills a buffer with random bytes. */
 static void random_bytes(uint8_t *p, size_t n) {
 #ifdef _WIN32
     BCryptGenRandom(NULL, p, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 #else
-    while (n) {                           /* getentropy: at most 256 bytes a call */
+    while (n) {
         const size_t k = n < 256 ? n : 256;
         if (getentropy(p, k) != 0) break;
         p += k; n -= k;
@@ -78,18 +72,18 @@ static void random_bytes(uint8_t *p, size_t n) {
 #endif
 }
 
+/* The key slot for a key seed. */
 static int key_index(int seed) {
     for (int i = 0; i < NKEYS; i++) if (KEYS[i].seed == seed) return i;
     return -1;
 }
 
+/* Reads a 32-bit value. */
 static int32_t rd32(const uint8_t *p) { int32_t v; memcpy(&v, p, 4); return v; }
+/* Writes a 32-bit value. */
 static void wr32(uint8_t *p, int32_t v) { memcpy(p, &v, 4); }
 
-/* KIRK AES-CBC (zero IV) on a buffer with the 20-byte header in front:
- * mode, 0, 0, key seed, size. Command 4 encrypts the data in place (after
- * the header); command 7 decrypts it to the start of the buffer. The fuse
- * commands (5, 8) need the console's key and fail, as in PPSSPP. */
+/* AES-CBC with a zero IV on a buffer with a 20-byte header (commands 4 and 7). */
 static int kirk_cbc(uint8_t *buf, int cmd) {
     if (cmd != KIRK_CMD_ENCRYPT_IV_0 && cmd != KIRK_CMD_DECRYPT_IV_0) return -1;
     const int mode = rd32(buf), seed = rd32(buf + 12), size = rd32(buf + 16);
@@ -107,7 +101,7 @@ static int kirk_cbc(uint8_t *buf, int cmd) {
             memcpy(iv, d + i, 16);
         }
     } else {
-        for (int i = 0; i < size; i += 16) {          /* output 20 bytes lower: safe front to back */
+        for (int i = 0; i < size; i += 16) {
             uint8_t c[16];
             memcpy(c, d + i, 16);
             if (aes_block(k, 0, c, blk)) return -1;
@@ -118,10 +112,8 @@ static int kirk_cbc(uint8_t *buf, int cmd) {
     return 0;
 }
 
-/* ---- chnnlsv (sceSd*) ----------------------------------------------------------------- */
-
-typedef struct { int mode; uint8_t result[16], key[16]; int keyLength; } mac_ctx;     /* pspChnnlsvContext1 */
-typedef struct { int mode, unkn; uint8_t cryptedData[0x92]; } cipher_ctx;              /* pspChnnlsvContext2 */
+typedef struct { int mode; uint8_t result[16], key[16]; int keyLength; } mac_ctx;
+typedef struct { int mode, unkn; uint8_t cryptedData[0x92]; } cipher_ctx;
 
 static uint8_t dataBuf[2048 + 20];
 static uint8_t *const dataBuf2 = dataBuf + 20;
@@ -133,14 +125,19 @@ static const uint8_t key19DC[16]  = {0xEC, 0x6D, 0x29, 0x59, 0x26, 0x35, 0xA5, 0
 static const uint8_t key199C[16]  = {0x36, 0xA5, 0x3E, 0xAC, 0xC5, 0x26, 0x9E, 0xA3, 0x83, 0xD9, 0xEC, 0x25, 0x6C, 0x48, 0x48, 0x72};
 static const uint8_t key19AC[16]  = {0xD8, 0xC0, 0xB0, 0xF3, 0x3E, 0x6B, 0x76, 0x85, 0xFD, 0xFB, 0x4D, 0x7D, 0x45, 0x1E, 0x92, 0x03};
 
+/* XORs one buffer into another. */
 static void memxor(uint8_t *d, const uint8_t *s, size_t n) { while (n--) *d++ ^= *s++; }
 
+/* The key seed for a mode. */
 static int numFromMode(int mode) {
     switch (mode) { case 1: return 3; case 2: return 5; case 3: return 12; case 4: return 13; case 6: return 17; default: return 16; }
 }
+/* The second key seed for a mode. */
 static int numFromMode2(int mode) { return mode == 1 ? 4 : mode == 3 ? 14 : 18; }
+/* The key type for a mode. */
 static int typeFromMode(int mode) { return (mode == 1 || mode == 2) ? 83 : (mode == 3 || mode == 4) ? 87 : 100; }
 
+/* Encrypts or decrypts with a key seed. */
 static int kirkSendCmd(uint8_t *data, int length, int num, int encrypt) {
     wr32(data + 0, encrypt ? KIRK_MODE_ENCRYPT_CBC : KIRK_MODE_DECRYPT_CBC);
     wr32(data + 4, 0);
@@ -150,6 +147,7 @@ static int kirkSendCmd(uint8_t *data, int length, int num, int encrypt) {
     return kirk_cbc(data, encrypt ? KIRK_CMD_ENCRYPT_IV_0 : KIRK_CMD_DECRYPT_IV_0) ? -257 : 0;
 }
 
+/* Encrypts or decrypts with the console key (not available). */
 static int kirkSendFuseCmd(uint8_t *data, int length, int encrypt) {
     wr32(data + 0, encrypt ? KIRK_MODE_ENCRYPT_CBC : KIRK_MODE_DECRYPT_CBC);
     wr32(data + 4, 0);
@@ -159,6 +157,7 @@ static int kirkSendFuseCmd(uint8_t *data, int length, int encrypt) {
     return kirk_cbc(data, encrypt ? KIRK_CMD_ENCRYPT_IV_FUSE : KIRK_CMD_DECRYPT_IV_FUSE) ? -258 : 0;
 }
 
+/* Decrypts a buffer and chains it with the previous block. */
 static int sub_15B0(uint8_t *data, int alignedLen, uint8_t *buf, int val) {
     uint8_t sp0[16];
     memcpy(sp0, data + alignedLen + 4, 16);
@@ -169,6 +168,7 @@ static int sub_15B0(uint8_t *data, int alignedLen, uint8_t *buf, int val) {
     return 0;
 }
 
+/* Makes the cipher's key stream for a mode and XORs it into the data. */
 static int sub_0000(uint8_t *data_out, uint8_t *data, int alignedLen, const uint8_t *data2, int *data3, int mode) {
     memcpy(data_out + 20, data2, 16);
     const int type = typeFromMode(mode);
@@ -198,6 +198,7 @@ static int sub_0000(uint8_t *data_out, uint8_t *data, int alignedLen, const uint
     return 0;
 }
 
+/* Encrypts a buffer chained with the running result. */
 static int sub_1510(uint8_t *data, int size, uint8_t *result, int num) {
     memxor(data + 20, result, 16);
     int res = kirkSendCmd(data, size, num, 1);
@@ -206,6 +207,7 @@ static int sub_1510(uint8_t *data, int size, uint8_t *result, int num) {
     return 0;
 }
 
+/* Starts a save hash. */
 static int sceSdMacInit(mac_ctx *ctx, int value) {
     ctx->mode = value;
     memset(ctx->result, 0, 16);
@@ -214,6 +216,7 @@ static int sceSdMacInit(mac_ctx *ctx, int value) {
     return 0;
 }
 
+/* Adds data to a save hash. */
 static int sceSdMacUpdate(mac_ctx *ctx, const uint8_t *data, int length) {
     if (ctx->keyLength >= 17) return -1026;
     if (ctx->keyLength + length < 17) {
@@ -239,15 +242,17 @@ static int sceSdMacUpdate(mac_ctx *ctx, const uint8_t *data, int length) {
         dataBuf2[newSize++] = data[i];
     }
     if (newSize) sub_1510(dataBuf, newSize, ctx->result, num);
-    return 0;                          /* as the firmware does (see PPSSPP) */
+    return 0;
 }
 
+/* Shifts a block left by one bit for the hash subkey. */
 static void shift_left_xor(uint8_t d[16]) {
     const int t = (d[0] & 0x80) ? 135 : 0;
     for (int i = 0; i < 15; i++) d[i] = (uint8_t)((d[i] << 1) | (d[i + 1] >> 7));
     d[15] = (uint8_t)((d[15] << 1) ^ t);
 }
 
+/* Finishes a save hash. */
 static int sceSdMacFinal(mac_ctx *ctx, uint8_t *in_hash, const uint8_t *in_key) {
     if (ctx->keyLength >= 17) return -1026;
     const int num = numFromMode(ctx->mode);
@@ -290,6 +295,7 @@ static int sceSdMacFinal(mac_ctx *ctx, uint8_t *in_hash, const uint8_t *in_key) 
     return 0;
 }
 
+/* Starts the save cipher. */
 static int sceSdCipherInit(cipher_ctx *ctx2, int mode, int uknw, uint8_t *data, const uint8_t *cryptkey) {
     ctx2->mode = mode;
     ctx2->unkn = 1;
@@ -301,7 +307,7 @@ static int sceSdCipherInit(cipher_ctx *ctx2, int mode, int uknw, uint8_t *data, 
     if (uknw == 1) {
         uint8_t kirkHeader[37];
         uint8_t *kirkData = kirkHeader + 20;
-        random_bytes(kirkHeader, 20);              /* KIRK command 14 (random) in the firmware */
+        random_bytes(kirkHeader, 20);
         memcpy(kirkHeader + 20, kirkHeader, 16);
         memset(kirkHeader + 32, 0, 4);
         const int type = typeFromMode(mode);
@@ -322,6 +328,7 @@ static int sceSdCipherInit(cipher_ctx *ctx2, int mode, int uknw, uint8_t *data, 
     return 0;
 }
 
+/* Runs the save cipher over data. */
 static int sceSdCipherUpdate(cipher_ctx *ctx, uint8_t *data, int alignedLen) {
     if (alignedLen == 0) return 0;
     if (alignedLen & 0xF) return -1025;
@@ -337,6 +344,7 @@ static int sceSdCipherUpdate(cipher_ctx *ctx, uint8_t *data, int alignedLen) {
     return sub_0000(kirkData, data + i, alignedLen, ctx->cryptedData, &ctx->unkn, ctx->mode);
 }
 
+/* Ends the save cipher. */
 static int sceSdCipherFinal(cipher_ctx *ctx) {
     memset(ctx->cryptedData, 0, 16);
     ctx->unkn = 0;
@@ -344,15 +352,13 @@ static int sceSdCipherFinal(cipher_ctx *ctx) {
     return 0;
 }
 
-/* ---- savedata (PPSSPP SavedataParam) -------------------------------------------------- */
-
 static uint32_t align16(uint32_t n) { return (n + 15) & ~15u; }
 
-static void lock(void) {}              /* everything runs on the game's thread */
+/* No locking: everything runs on one thread. */
+static void lock(void) {}
 static void unlock(void) {}
 
-/* DecryptData: data = the file (16-byte IV + cipher text), zero-padded to
- * a 16-byte multiple by the caller. */
+/* Decrypts a save file's data. */
 static int decrypt_data(int mode, uint8_t *data, uint32_t *dataLen, uint32_t *alignedLen, const uint8_t *cryptkey, const uint8_t *expectedHash) {
     mac_ctx ctx1; cipher_ctx ctx2;
     memset(&ctx1, 0, sizeof ctx1); memset(&ctx2, 0, sizeof ctx2);
@@ -374,6 +380,7 @@ static int decrypt_data(int mode, uint8_t *data, uint32_t *dataLen, uint32_t *al
     return 0;
 }
 
+/* Decrypts a save file. */
 int savecrypt_decrypt(int mode, const uint8_t *file, uint32_t file_len, const uint8_t *key,
                       const uint8_t *expected_hash, uint8_t **out, uint32_t *out_len) {
     *out = NULL; *out_len = 0;
@@ -391,6 +398,7 @@ int savecrypt_decrypt(int mode, const uint8_t *file, uint32_t file_len, const ui
     return 0;
 }
 
+/* Encrypts save data and returns its hash. */
 int savecrypt_encrypt(int mode, const uint8_t *plain, uint32_t len, const uint8_t *key,
                       uint8_t **out, uint32_t *out_len, uint8_t hash[16]) {
     *out = NULL; *out_len = 0;
@@ -398,7 +406,7 @@ int savecrypt_encrypt(int mode, const uint8_t *plain, uint32_t len, const uint8_
     const uint32_t aligned = align16(len);
     uint8_t *data = (uint8_t *)calloc(1, aligned + 0x10);
     if (!data) return -1;
-    memcpy(data + 0x10, plain, len);           /* the IV goes in front */
+    memcpy(data + 0x10, plain, len);
     const uint8_t *ck = mode > 1 ? key : NULL;
     mac_ctx ctx1; cipher_ctx ctx2;
     memset(&ctx1, 0, sizeof ctx1); memset(&ctx2, 0, sizeof ctx2);
@@ -422,7 +430,7 @@ int savecrypt_encrypt(int mode, const uint8_t *plain, uint32_t len, const uint8_
     return 0;
 }
 
-/* BuildHash: 0x01 fill when the mode needs the console key (as PPSSPP). */
+/* A save hash for a mode. */
 static void build_hash(uint8_t out[16], const uint8_t *data, uint32_t alignedLen, int mode) {
     mac_ctx ctx1;
     memset(&ctx1, 0, sizeof ctx1);
@@ -432,8 +440,9 @@ static void build_hash(uint8_t out[16], const uint8_t *data, uint32_t alignedLen
     if (sceSdMacFinal(&ctx1, out, NULL) < 0) memset(out, 0x01, 16);
 }
 
+/* Writes the save's hashes into PARAM.SFO. */
 int savecrypt_sfo_hash(uint8_t *sfo, uint32_t sfo_size, uint32_t params_off, int mode) {
-    const uint32_t aligned = align16(sfo_size);   /* the caller pads with zeroes */
+    const uint32_t aligned = align16(sfo_size);
     uint8_t *p = sfo + params_off, h[16];
     memset(p, 0, 128);
     int first = (mode & 2) ? 4 : 2, second = (mode & 2) ? 3 : 0;

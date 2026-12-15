@@ -1,20 +1,15 @@
-/* aes128.c -- AES-128 single blocks, written from the standard (FIPS-197,
- * "Advanced Encryption Standard", NIST 2001): the S-box is computed from its
- * definition (multiplicative inverse in GF(2^8), then the affine transform),
- * not taken from a table. Byte-oriented and plain; speed is not a concern
- * for save files.
+/* aes128.c -- AES-128 single blocks (FIPS-197), portable C.
  * MIT License, Copyright (c) 2026 zmbkilla. */
 #include "aes128.h"
 
-#include <string.h>
-
-static uint8_t SBOX[256], INV[256];
+static uint8_t S[256], SI[256];
+static uint32_t TE[4][256], TD[4][256];
 static int g_ready;
 
-/* Multiplication by x (i.e. {02}) in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1. */
 static uint8_t xt(uint8_t a) { return (uint8_t)((a << 1) ^ (a & 0x80 ? 0x1B : 0)); }
 
-static uint8_t mul(uint8_t a, uint8_t b) {
+/* Multiplies two bytes in GF(2^8). */
+static uint8_t gmul(uint8_t a, uint8_t b) {
     uint8_t r = 0;
     while (b) {
         if (b & 1) r ^= a;
@@ -26,83 +21,117 @@ static uint8_t mul(uint8_t a, uint8_t b) {
 
 static uint8_t rotl8(uint8_t v, int n) { return (uint8_t)((v << n) | (v >> (8 - n))); }
 
+/* Packs four bytes into a word. */
+static uint32_t col(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    return (uint32_t)a | (uint32_t)b << 8 | (uint32_t)c << 16 | (uint32_t)d << 24;
+}
+
+/* Builds the AES tables. */
 static void make_tables(void) {
+    uint8_t ex[256], lg[256];
+    uint8_t p = 1;
+    for (int i = 0; i < 255; i++) {
+        ex[i] = p;
+        lg[p] = (uint8_t)i;
+        p = (uint8_t)(p ^ xt(p));
+    }
     for (int x = 0; x < 256; x++) {
-        uint8_t inv = 0;                        /* {00} maps to {00} */
-        if (x) for (int y = 1; y < 256; y++) if (mul((uint8_t)x, (uint8_t)y) == 1) { inv = (uint8_t)y; break; }
-        /* the affine transform (FIPS-197 5.1.1): b ^ b<<<1 ^ b<<<2 ^ b<<<3 ^ b<<<4 ^ 0x63 */
+        const uint8_t inv = x ? ex[(255 - lg[x]) % 255] : 0;
         const uint8_t s = (uint8_t)(inv ^ rotl8(inv, 1) ^ rotl8(inv, 2) ^ rotl8(inv, 3) ^ rotl8(inv, 4) ^ 0x63);
-        SBOX[x] = s;
-        INV[s] = (uint8_t)x;
+        S[x] = s;
+        SI[s] = (uint8_t)x;
+    }
+    for (int x = 0; x < 256; x++) {
+        const uint8_t s = S[x], s2 = gmul(s, 2), s3 = gmul(s, 3);
+        TE[0][x] = col(s2, s, s, s3);
+        TE[1][x] = col(s3, s2, s, s);
+        TE[2][x] = col(s, s3, s2, s);
+        TE[3][x] = col(s, s, s3, s2);
+        const uint8_t i = SI[x], i9 = gmul(i, 9), ib = gmul(i, 11), id = gmul(i, 13), ie = gmul(i, 14);
+        TD[0][x] = col(ie, i9, id, ib);
+        TD[1][x] = col(ib, ie, i9, id);
+        TD[2][x] = col(id, ib, ie, i9);
+        TD[3][x] = col(i9, id, ib, ie);
     }
     g_ready = 1;
 }
 
+static uint32_t load32(const uint8_t *b) { return col(b[0], b[1], b[2], b[3]); }
+
+/* Stores a word as four bytes. */
+static void store32(uint8_t *b, uint32_t w) {
+    b[0] = (uint8_t)w; b[1] = (uint8_t)(w >> 8); b[2] = (uint8_t)(w >> 16); b[3] = (uint8_t)(w >> 24);
+}
+
+/* Runs the S-box on each byte of a word. */
+static uint32_t sub_word(uint32_t w) {
+    return col(S[w & 0xFF], S[(w >> 8) & 0xFF], S[(w >> 16) & 0xFF], S[w >> 24]);
+}
+
+/* Inverse MixColumns on one word. */
+static uint32_t inv_mix(uint32_t w) {
+    return TD[0][S[w & 0xFF]] ^ TD[1][S[(w >> 8) & 0xFF]] ^ TD[2][S[(w >> 16) & 0xFF]] ^ TD[3][S[w >> 24]];
+}
+
+/* Expands a key for encryption and decryption. */
 void aes128_init(aes128_ctx *c, const uint8_t key[16]) {
     if (!g_ready) make_tables();
-    memcpy(c->rk, key, 16);
+    for (int i = 0; i < 4; i++) c->ek[i] = load32(key + 4 * i);
     uint8_t rcon = 1;
-    for (int i = 16; i < 176; i += 4) {         /* KeyExpansion (5.2), Nk = 4 */
-        uint8_t t[4] = { c->rk[i - 4], c->rk[i - 3], c->rk[i - 2], c->rk[i - 1] };
-        if (i % 16 == 0) {
-            const uint8_t f = t[0];
-            t[0] = (uint8_t)(SBOX[t[1]] ^ rcon);
-            t[1] = SBOX[t[2]];
-            t[2] = SBOX[t[3]];
-            t[3] = SBOX[f];
+    for (int i = 4; i < 44; i++) {
+        uint32_t t = c->ek[i - 1];
+        if (i % 4 == 0) {
+            t = sub_word(t >> 8 | t << 24) ^ rcon;
             rcon = xt(rcon);
         }
-        for (int j = 0; j < 4; j++) c->rk[i + j] = (uint8_t)(c->rk[i - 16 + j] ^ t[j]);
+        c->ek[i] = c->ek[i - 4] ^ t;
     }
-}
-
-/* The state is the 16 bytes in input order: column c is s[4c .. 4c+3]. */
-static void add_key(uint8_t s[16], const uint8_t *k) { for (int i = 0; i < 16; i++) s[i] ^= k[i]; }
-
-static void shift_rows(uint8_t s[16], int inverse) {
-    uint8_t t[16];
-    for (int c = 0; c < 4; c++)
-        for (int r = 0; r < 4; r++) {
-            const int from = inverse ? (c - r + 4) % 4 : (c + r) % 4;
-            t[4 * c + r] = s[4 * from + r];
+    for (int r = 0; r <= 10; r++)
+        for (int j = 0; j < 4; j++) {
+            const uint32_t w = c->ek[4 * (10 - r) + j];
+            c->dk[4 * r + j] = (r == 0 || r == 10) ? w : inv_mix(w);
         }
-    memcpy(s, t, 16);
 }
 
-static void mix_columns(uint8_t s[16], int inverse) {
-    static const uint8_t F[4] = { 2, 3, 1, 1 }, I[4] = { 14, 11, 13, 9 };
-    const uint8_t *m = inverse ? I : F;
-    for (int c = 0; c < 4; c++) {
-        uint8_t a[4], *col = s + 4 * c;
-        memcpy(a, col, 4);
-        for (int r = 0; r < 4; r++)
-            col[r] = (uint8_t)(mul(a[0], m[(4 - r) % 4]) ^ mul(a[1], m[(5 - r) % 4]) ^
-                               mul(a[2], m[(6 - r) % 4]) ^ mul(a[3], m[(7 - r) % 4]));
-    }
-}
+#define B0(w) ((w) & 0xFF)
+#define B1(w) (((w) >> 8) & 0xFF)
+#define B2(w) (((w) >> 16) & 0xFF)
+#define B3(w) ((w) >> 24)
 
+/* Encrypts one block. */
 void aes128_encrypt(const aes128_ctx *c, const uint8_t in[16], uint8_t out[16]) {
-    uint8_t s[16];
-    memcpy(s, in, 16);
-    add_key(s, c->rk);
-    for (int round = 1; round <= 10; round++) {
-        for (int i = 0; i < 16; i++) s[i] = SBOX[s[i]];
-        shift_rows(s, 0);
-        if (round < 10) mix_columns(s, 0);
-        add_key(s, c->rk + 16 * round);
+    const uint32_t *k = c->ek;
+    uint32_t s0 = load32(in) ^ k[0], s1 = load32(in + 4) ^ k[1], s2 = load32(in + 8) ^ k[2], s3 = load32(in + 12) ^ k[3];
+    for (int r = 1; r < 10; r++) {
+        k += 4;
+        const uint32_t t0 = TE[0][B0(s0)] ^ TE[1][B1(s1)] ^ TE[2][B2(s2)] ^ TE[3][B3(s3)] ^ k[0];
+        const uint32_t t1 = TE[0][B0(s1)] ^ TE[1][B1(s2)] ^ TE[2][B2(s3)] ^ TE[3][B3(s0)] ^ k[1];
+        const uint32_t t2 = TE[0][B0(s2)] ^ TE[1][B1(s3)] ^ TE[2][B2(s0)] ^ TE[3][B3(s1)] ^ k[2];
+        const uint32_t t3 = TE[0][B0(s3)] ^ TE[1][B1(s0)] ^ TE[2][B2(s1)] ^ TE[3][B3(s2)] ^ k[3];
+        s0 = t0; s1 = t1; s2 = t2; s3 = t3;
     }
-    memcpy(out, s, 16);
+    k += 4;
+    store32(out, col(S[B0(s0)], S[B1(s1)], S[B2(s2)], S[B3(s3)]) ^ k[0]);
+    store32(out + 4, col(S[B0(s1)], S[B1(s2)], S[B2(s3)], S[B3(s0)]) ^ k[1]);
+    store32(out + 8, col(S[B0(s2)], S[B1(s3)], S[B2(s0)], S[B3(s1)]) ^ k[2]);
+    store32(out + 12, col(S[B0(s3)], S[B1(s0)], S[B2(s1)], S[B3(s2)]) ^ k[3]);
 }
 
+/* Decrypts one block. */
 void aes128_decrypt(const aes128_ctx *c, const uint8_t in[16], uint8_t out[16]) {
-    uint8_t s[16];
-    memcpy(s, in, 16);
-    add_key(s, c->rk + 160);
-    for (int round = 9; round >= 0; round--) {
-        shift_rows(s, 1);
-        for (int i = 0; i < 16; i++) s[i] = INV[s[i]];
-        add_key(s, c->rk + 16 * round);
-        if (round > 0) mix_columns(s, 1);
+    const uint32_t *k = c->dk;
+    uint32_t s0 = load32(in) ^ k[0], s1 = load32(in + 4) ^ k[1], s2 = load32(in + 8) ^ k[2], s3 = load32(in + 12) ^ k[3];
+    for (int r = 1; r < 10; r++) {
+        k += 4;
+        const uint32_t t0 = TD[0][B0(s0)] ^ TD[1][B1(s3)] ^ TD[2][B2(s2)] ^ TD[3][B3(s1)] ^ k[0];
+        const uint32_t t1 = TD[0][B0(s1)] ^ TD[1][B1(s0)] ^ TD[2][B2(s3)] ^ TD[3][B3(s2)] ^ k[1];
+        const uint32_t t2 = TD[0][B0(s2)] ^ TD[1][B1(s1)] ^ TD[2][B2(s0)] ^ TD[3][B3(s3)] ^ k[2];
+        const uint32_t t3 = TD[0][B0(s3)] ^ TD[1][B1(s2)] ^ TD[2][B2(s1)] ^ TD[3][B3(s0)] ^ k[3];
+        s0 = t0; s1 = t1; s2 = t2; s3 = t3;
     }
-    memcpy(out, s, 16);
+    k += 4;
+    store32(out, col(SI[B0(s0)], SI[B1(s3)], SI[B2(s2)], SI[B3(s1)]) ^ k[0]);
+    store32(out + 4, col(SI[B0(s1)], SI[B1(s0)], SI[B2(s3)], SI[B3(s2)]) ^ k[1]);
+    store32(out + 8, col(SI[B0(s2)], SI[B1(s1)], SI[B2(s0)], SI[B3(s3)]) ^ k[2]);
+    store32(out + 12, col(SI[B0(s3)], SI[B1(s2)], SI[B2(s1)], SI[B3(s0)]) ^ k[3]);
 }
